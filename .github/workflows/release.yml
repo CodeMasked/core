@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  release:
+    name: Build, pack, and publish release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps --no-fund
+
+      - name: Build
+        run: npm run build
+
+      - name: Pack tarball
+        run: |
+          set -e
+          npm pack
+          TARBALL=$(ls *.tgz 2>/dev/null | head -n 1)
+          if [ -z "$TARBALL" ]; then
+            echo "Error: npm pack produced no .tgz file." >&2
+            exit 1
+          fi
+          echo "TARBALL=$TARBALL" >> "$GITHUB_ENV"
+
+      - name: Generate SHA-256 checksum
+        run: |
+          set -e
+          sha256sum "$TARBALL" > "${TARBALL}.sha256"
+          echo "CHECKSUM_FILE=${TARBALL}.sha256" >> "$GITHUB_ENV"
+          echo "Checksum:"
+          cat "${TARBALL}.sha256"
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          set -e
+          # Strip the leading "v" so the script receives a bare version like "0.1.0".
+          VERSION="${GITHUB_REF_NAME#v}"
+          node scripts/extract-changelog-section.js "$VERSION" > release-notes.txt
+          echo "Release notes:"
+          cat release-notes.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: release-notes.txt
+          files: |
+            ${{ env.TARBALL }}
+            ${{ env.CHECKSUM_FILE }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload artifacts for verify job
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: |
+            ${{ env.TARBALL }}
+            ${{ env.CHECKSUM_FILE }}
+          retention-days: 1
+
+  checksum-verify:
+    name: Verify checksum of published release asset
+    runs-on: ubuntu-latest
+    needs: release
+    permissions:
+      contents: read
+
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+
+      - name: Verify SHA-256 checksum
+        run: |
+          set -e
+          CHECKSUM_FILE=$(ls *.sha256 2>/dev/null | head -n 1)
+          if [ -z "$CHECKSUM_FILE" ]; then
+            echo "Error: no .sha256 file found in downloaded artifacts." >&2
+            exit 1
+          fi
+          echo "Verifying checksum from $CHECKSUM_FILE …"
+          sha256sum --check "$CHECKSUM_FILE"
+          echo "Checksum verification passed."
